@@ -40,7 +40,233 @@ struct Filter {
 
 @Observable
 class AppModel {
+    var title: String {
+        documents.count == 1 ? documents.first?.title ?? "" : "XCStringEditor"
+    }
+    
+    var currentLanguage: Language = .english {
+        didSet {
+            selected.removeAll()
+            
+            for doc in documents {
+                doc.currentLanguage = currentLanguage
+            }
+        }
+    }
+    var documents: [DocumentModel] = []
+    var selected = Set<LocalizeItem.ID>()
+    var editingID: String?
+    var sortOrder: [KeyPathComparator<LocalizeItem>] = [
+        .init(\.state, order: SortOrder.forward),
+        .init(\.key, order: SortOrder.forward)
+    ]
+    
+    var forceClose: Bool = false
+    var canClose: Bool { documents.allSatisfy(\.canClose) || forceClose}
+    var isModified: Bool { documents.map(\.isModified).contains(true) }
+    var isLoading: Bool { documents.map(\.isLoading).contains(true) }
+    var languages: [Language] {
+        documents
+            .map(\.languages)
+            .reduce(into: Set<Language>()) { result, languages in
+                result = result.union(languages)
+            }
+            .map(\.self)
+    }
+    
+    var localizeItems: [LocalizeItem] {
+        documents.flatMap(\.localizeItems)
+    }
+    
+    var filter: Filter = Filter() {
+        didSet {
+            for document in documents {
+                document.localizeItems = document.filteredItems()
+            }
+        }
+    }
+    var searchText: String = "" {
+        didSet {
+            for document in documents {
+                document.localizeItems = document.filteredItems()
+            }
+        }
+    }
+    
+    var showAPIKeyAlert: Bool = false
+    
+    var staleItemsHidden: Bool = false {
+        didSet {
+            UserDefaults.standard.set(staleItemsHidden, forKey: "StaleItemsHidden")
+            for document in documents {
+                document.localizeItems = document.filteredItems()
+            }
+        }
+    }
+    
+    var dontTranslateItemsHidden: Bool = false {
+        didSet {
+            UserDefaults.standard.set(dontTranslateItemsHidden, forKey: "DontTranslateItemsHidden")
+            for document in documents {
+                document.localizeItems = document.filteredItems()
+            }
+        }
+    }
+    
+    var translateLaterItemsHidden: Bool = false {
+        didSet {
+            UserDefaults.standard.set(translateLaterItemsHidden, forKey: "TranslateLaterItemsHidden")
+            for document in documents {
+                document.localizeItems = document.filteredItems()
+            }
+        }
+    }
+    
+    func load(file: URL) {
+        do {
+            try loadFile(at: file)
+        } catch {
+            print("Failed to load file: \(error)")
+        }
+    }
+    
+    func loadFile(at file: URL) throws {
+        let ext = file.pathExtension.lowercased()
+        
+        switch ext {
+        case "xcstrings":
+            try loadXCString(of: file)
+            
+            addToRecent(file: file)
+        case "xcodeproj":
+            // Buscar todos los .xcstrings dentro del proyecto o workspace
+            for xcstringUrl in xcstringsInProject(file) {
+                try loadXCString(of: xcstringUrl)
+            }
+            
+            addToRecent(file: file)
+        default:
+            print("Unsupported file type: \(ext)")
+        }
+    }
+    
+    func addToRecent(file: URL) {
+        // Update recent files
+        var recents = UserDefaults.standard.array(forKey: "RecentFiles") as? [String] ?? [String]()
+        if let index = recents.firstIndex(where: { $0 == file.path(percentEncoded: false) }) {
+            recents.remove(at: index)
+        }
+        recents.append(file.path(percentEncoded: false))
+        if recents.count > 15 {
+            recents.removeFirst(recents.count - 15)
+        }
+        UserDefaults.standard.set(recents, forKey: "RecentFiles")
+    }
+    
+    func xcstringsInProject(_ xcodeproj: URL) -> [URL] {
+        let projectFile = xcodeproj.appendingPathComponent("project.pbxproj")
+        guard let content = try? String(contentsOf: projectFile) else {
+            print("No se pudo leer project.pbxproj")
+            return []
+        }
 
+        let pattern = #"path = (.+\.xcstrings);"#
+        let regex = try? NSRegularExpression(pattern: pattern, options: [])
+
+        let nsrange = NSRange(content.startIndex..<content.endIndex, in: content)
+        let matches = regex?.matches(in: content, options: [], range: nsrange) ?? []
+
+        var results = [URL]()
+        for match in matches {
+            if let range = Range(match.range(at: 1), in: content) {
+                let xcString = content[range].trimmingCharacters(in: .whitespacesAndNewlines)
+
+                let projectRoot = xcodeproj.deletingLastPathComponent()
+                // Construimos la URL estándar
+                if let fileURL = findFileRecursively(named: xcString, in: projectRoot) {
+                    results.append(fileURL)
+                    print("Resultado: \(fileURL)")
+                } else {
+                    print("No se encontró el archivo \(xcString) para path: \(projectRoot)")
+                }
+            }
+        }
+
+        return results
+    }
+
+    // Helper para búsqueda recursiva
+    private func findFileRecursively(named: String, in directory: URL) -> URL? {
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: nil) {
+            for case let file as URL in enumerator {
+                if file.lastPathComponent == named {
+                    return file
+                }
+            }
+        }
+        return nil
+    }
+    
+    private func findXCStrings(in directory: URL) -> [URL] {
+        var results = [URL]()
+        
+        func scan(url: URL) {
+            guard let contents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) else {
+                return
+            }
+            
+            for item in contents {
+                if item.pathExtension.lowercased() == "xcstrings" {
+                    results.append(item)
+                } else {
+                    var isDirectory: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: item.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                        scan(url: item)
+                    }
+                }
+            }
+        }
+        
+        scan(url: directory)
+        return results
+    }
+    
+    func loadXCString(of file: URL) throws {
+        let document = DocumentModel(appModel: self)
+        try document.load(file: file)
+        document.currentLanguage = currentLanguage
+        
+        documents.append(document)
+    }
+    
+    func item(with id: LocalizeItem.ID) -> LocalizeItem? {
+        for document in documents {
+            if let item = document.item(with: id) {
+                return item
+            }
+        }
+        
+        return nil
+    }
+    
+    func sort(using comparator: [KeyPathComparator<LocalizeItem>]) {
+        for document in documents {
+            document.sort(using: comparator)
+        }
+    }
+    
+    init() {
+        staleItemsHidden = UserDefaults.standard.bool(forKey: "StaleItemsHidden")
+        translateLaterItemsHidden = UserDefaults.standard.bool(forKey: "TranslateLaterItemsHidden")
+        dontTranslateItemsHidden = UserDefaults.standard.bool(forKey: "DontTranslateItemsHidden")
+    }
+}
+
+@Observable
+class DocumentModel: Identifiable {
+    private let appModel: AppModel
+    
     private(set) var fileURL: URL?
     private(set) var title: String?
 
@@ -49,12 +275,10 @@ class AppModel {
 
     @ObservationIgnored
     private(set) var allLocalizeItems: [LocalizeItem] = []
-    private(set) var localizeItems: [LocalizeItem] = []
+    var localizeItems: [LocalizeItem] = []
     var baseLanguage: Language = .english
     var currentLanguage: Language = .english {
         didSet {
-            selected.removeAll()
-            
             reloadData()
             
             settings.lastLanguage = currentLanguage.code
@@ -63,60 +287,30 @@ class AppModel {
             }
         }
     }
-    var editingID: String?
-    var sortOrder: [KeyPathComparator<LocalizeItem>] = [
-        .init(\.state, order: SortOrder.forward),
-        .init(\.key, order: SortOrder.forward)
-    ]
-    var searchText: String = "" {
-        didSet {
-            // TODO: debounce
-            localizeItems = filteredItems()
-        }
-    }
+    
+    var sortOrder: [KeyPathComparator<LocalizeItem>] { appModel.sortOrder }
+    var searchText: String { appModel.searchText }
     var isModified: Bool = false
-    var forceClose: Bool = false
-    var canClose: Bool { forceClose || isModified == false }
+    var canClose: Bool { isModified == false }
 
     var openingFileURL: URL?
     
 //    private var debouncedSearchText: String = ""
 //    private var cancellables = Set<AnyCancellable>()
-    var filter: Filter = Filter() {
-        didSet {
-            localizeItems = filteredItems()
-        }
+    var filter: Filter {
+        appModel.filter
     }
-    var translateLaterItemsHidden: Bool = false {
-        didSet {
-            UserDefaults.standard.set(translateLaterItemsHidden, forKey: "TranslateLaterItemsHidden")
-            localizeItems = filteredItems()
-        }
+    
+    var item: LocalizeItem {
+        .init(document: self)
     }
-    var staleItemsHidden: Bool = false {
-        didSet {
-            UserDefaults.standard.set(staleItemsHidden, forKey: "StaleItemsHidden")
-            localizeItems = filteredItems()
-        }
-    }
-    var dontTranslateItemsHidden: Bool = false {
-        didSet {
-            UserDefaults.standard.set(dontTranslateItemsHidden, forKey: "DontTranslateItemsHidden")
-            localizeItems = filteredItems()
-        }
-    }
-
-    var selected = Set<LocalizeItem.ID>()
     
     var settings: FileSettings!
     
-    var showAPIKeyAlert: Bool = false
     var isLoading: Bool = false
     var translator = TranslatorFactory.translator
-    init() {
-        translateLaterItemsHidden = UserDefaults.standard.bool(forKey: "TranslateLaterItemsHidden")
-        staleItemsHidden = UserDefaults.standard.bool(forKey: "StaleItemsHidden")
-        dontTranslateItemsHidden = UserDefaults.standard.bool(forKey: "DontTranslateItemsHidden")
+    init(appModel: AppModel) {
+        self.appModel = appModel
         
 //        searchText.publisher
 //            .debounce(for: 0.2, scheduler: RunLoop.main)
@@ -135,56 +329,39 @@ class AppModel {
 //            .store(in: &cancellables)
     }
     
-    func load(file: URL) {
-        do {
-            let data = try Data(contentsOf: file)
-            let xcstrings = try JSONDecoder().decode(XCStrings.self, from: data)
-            
-            print(xcstrings.version, xcstrings.sourceLanguage)
-            print("string count", xcstrings.strings.count)
-
-            // xcstrings.printStrings()
-
-            self.baseLanguage = xcstrings.sourceLanguage
-            self.xcstrings = xcstrings
-            self.languages = languages(in: xcstrings).sorted(using: KeyPathComparator<Language>(\.localizedName, order: .forward))
-
-            self.fileURL = file
-            if let projectName = self.projectName(for: file) {
-                self.title = "\(projectName)/\(file.deletingPathExtension().lastPathComponent)"
-            } else {
-                self.title = file.deletingPathExtension().lastPathComponent
-            }
-            self.settings = loadSettings()
-
-            print("settings file", settingsFileURL!.standardizedFileURL)
-            print("settings translatelater", settings.translateLater.count)
-            
-            self.allLocalizeItems = xcStringsToLocalizeItems(xcstrings: xcstrings, languages: self.languages)
-
-            // Setting currentLanguage triggers reloadData
-            self.currentLanguage = if let lastLanguage = Language(code: settings.lastLanguage), self.languages.contains(lastLanguage) {
-                lastLanguage
-            } else {
-                self.languages.first!
-            }
-            isModified = false
-            
-            
-            // Update recent files
-            var recents = UserDefaults.standard.array(forKey: "RecentFiles") as? [String] ?? [String]()
-            if let index = recents.firstIndex(where: { $0 == file.path(percentEncoded: false) }) {
-                recents.remove(at: index)
-            }
-            recents.append(file.path(percentEncoded: false))
-            if recents.count > 15 {
-                recents.removeFirst(recents.count - 15)
-            }
-            UserDefaults.standard.set(recents, forKey: "RecentFiles")
-
-        } catch {
-            print("Failed to load", error)
+    func load(file: URL) throws {
+        let data = try Data(contentsOf: file)
+        let xcstrings = try JSONDecoder().decode(XCStrings.self, from: data)
+        
+        print(xcstrings.version, xcstrings.sourceLanguage)
+        print("string count", xcstrings.strings.count)
+        
+        // xcstrings.printStrings()
+        
+        self.baseLanguage = xcstrings.sourceLanguage
+        self.xcstrings = xcstrings
+        self.languages = languages(in: xcstrings).sorted(using: KeyPathComparator<Language>(\.localizedName, order: .forward))
+        
+        self.fileURL = file
+        if let projectName = self.projectName(for: file) {
+            self.title = "\(projectName)/\(file.deletingPathExtension().lastPathComponent)"
+        } else {
+            self.title = file.deletingPathExtension().lastPathComponent
         }
+        self.settings = loadSettings()
+        
+        print("settings file", settingsFileURL!.standardizedFileURL)
+        print("settings translatelater", settings.translateLater.count)
+        
+        self.allLocalizeItems = xcStringsToLocalizeItems(xcstrings: xcstrings, languages: self.languages)
+        
+        // Setting currentLanguage triggers reloadData
+        self.currentLanguage = if let lastLanguage = Language(code: settings.lastLanguage), self.languages.contains(lastLanguage) {
+            lastLanguage
+        } else {
+            self.languages.first!
+        }
+        isModified = false
     }
     
     func projectName(for url: URL) -> String? {
@@ -344,7 +521,7 @@ class AppModel {
         allLocalizeItems = allItems
     }
 
-    private func filteredItems() -> [LocalizeItem] {
+    func filteredItems() -> [LocalizeItem] {
         // TODO: filter sub items
 
         if isModified {
@@ -356,13 +533,13 @@ class AppModel {
                 return false
             }
             
-            if dontTranslateItemsHidden == true && $0.shouldTranslate == false {
+            if appModel.dontTranslateItemsHidden == true && $0.shouldTranslate == false {
                 return false
             }
-            if translateLaterItemsHidden == true && $0.translateLater {
+            if appModel.translateLaterItemsHidden == true && $0.translateLater {
                 return false
             }
-            if staleItemsHidden == true && $0.isStale {
+            if appModel.staleItemsHidden == true && $0.isStale {
                 return false
             }
             
@@ -821,7 +998,7 @@ class AppModel {
     }
 
     func clearTranslation(ids: Set<LocalizeItem.ID>? = nil) {
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             updateItem(with: itemID) { item in
@@ -852,7 +1029,7 @@ class AppModel {
         }
 
         isLoading = true
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
 
         // TODO: Allow sending multiple translation requests simultaneously
         for itemID in itemIDs {
@@ -874,7 +1051,7 @@ class AppModel {
                 } catch {
                     // Handle errors during translation
                     if error as? TranslatorError == TranslatorError.invalidAPI {
-                        self.showAPIKeyAlert = true // Notify the user to check API key
+                        self.appModel.showAPIKeyAlert = true // Notify the user to check API key
                     } else {
                         logger.error("Failed to translate. \(error)")
                     }
@@ -886,7 +1063,7 @@ class AppModel {
     
     func reverseTranslate(ids: Set<LocalizeItem.ID>? = nil) async {
         isLoading = true
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
 
         // TODO: Allow sending multiple translation requests simultaneously
         for itemID in itemIDs {
@@ -902,7 +1079,7 @@ class AppModel {
                 }
                 catch {
                     if error as? TranslatorError == TranslatorError.invalidAPI {
-                        showAPIKeyAlert = true
+                        appModel.showAPIKeyAlert = true
                     } else {
                         logger.error("Failed to reverse translation. \(error)")
                     }
@@ -913,7 +1090,7 @@ class AppModel {
     }
 
     func markNeedsReview(ids: Set<LocalizeItem.ID>? = nil) {
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             updateItem(with: itemID) { item in
@@ -927,7 +1104,7 @@ class AppModel {
 
     func setShouldTranslate(_ shouldTranslate: Bool, for ids: Set<LocalizeItem.ID>? = nil) {
         var updatedIDs = [LocalizeItem.ID]()
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             updateItem(with: itemID) { item in
@@ -963,7 +1140,7 @@ class AppModel {
     }
 
     func reviewed(ids: Set<LocalizeItem.ID>? = nil) {
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             updateItem(with: itemID) { item in
@@ -979,7 +1156,7 @@ class AppModel {
     ///
     /// Mark can be done only to root items
     func markTranslateLater(ids: Set<LocalizeItem.ID>? = nil, value: Bool = true) {
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             updateItem(with: itemID) { item in
@@ -1028,7 +1205,7 @@ class AppModel {
     /// Mark can be done only to root items
     func markNeedsWork(ids: Set<LocalizeItem.ID>? = nil, value: Bool = true, allLanguages: Bool = false) {
         var updatedIDs = [LocalizeItem.ID]()
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             updateItem(with: itemID) { item in
@@ -1152,7 +1329,7 @@ class AppModel {
 
     
     func copyFromSourceText(ids: Set<LocalizeItem.ID>? = nil) {
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             guard let item = item(with: itemID) else {
@@ -1164,7 +1341,7 @@ class AppModel {
     
     func copySourceText(ids: Set<LocalizeItem.ID>? = nil) {
         var lines = [String]()
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             guard let item = item(with: itemID) else {
@@ -1174,13 +1351,16 @@ class AppModel {
                 lines.append(item.sourceString)
             }
         }
+        
+        guard lines.isEmpty == false else { return }
+        
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
     }
     
     func copyTranslationText(ids: Set<LocalizeItem.ID>? = nil) {
         var lines = [String]()
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             guard let item = item(with: itemID) else {
@@ -1190,13 +1370,16 @@ class AppModel {
                 lines.append(translation)
             }
         }
+        
+        guard lines.isEmpty == false else { return }
+        
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
     }
 
     func copySourceAndTranslationText(ids: Set<LocalizeItem.ID>? = nil) {
         var lines = [String]()
-        let itemIDs = ids ?? self.selected
+        let itemIDs = ids ?? self.appModel.selected
         
         for itemID in itemIDs {
             guard let item = item(with: itemID) else {
@@ -1204,6 +1387,9 @@ class AppModel {
             }
             lines.append("\(item.sourceString) = \(item.translation ?? "")")
         }
+        
+        guard lines.isEmpty == false else { return }
+        
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
     }
@@ -1273,3 +1459,4 @@ class AppModel {
     }
     
 }
+
